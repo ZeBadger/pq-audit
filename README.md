@@ -11,9 +11,13 @@ It changes nothing on the system it audits.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/ZeBadger/pq-audit/main/pq-audit.sh
-less pq-audit.sh            # read it first: it's going to run as root
-sudo bash pq-audit.sh
+less pq-audit.sh            # read it first: you're about to run it as root
+chmod +x pq-audit.sh
+sudo ./pq-audit.sh
 ```
+
+It doesn't ask for root itself: run it with `sudo` (or as root) for the full
+audit. See [Usage](#usage) for what it can and can't see without root.
 
 ---
 

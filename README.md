@@ -30,7 +30,7 @@ that risk need different answers.
 | | What it protects | When it matters | What to do |
 |---|---|---|---|
 | **[KEX] Key exchange** | The keys that encrypt each connection | **Now.** Traffic recorded today can be decrypted later ("harvest now, decrypt later") | Use **hybrid** post-quantum key exchange: `X25519MLKEM768` for TLS, `mlkem768x25519-sha256` / `sntrup761x25519` for SSH |
-| **[SIG] Signatures** | Identity: certificates, host keys, login keys | Only at the moment of an attack | Use the strongest classical keys available (ECDSA P-384, RSA-3072+) until post-quantum signatures are offered by your CA and OpenSSH |
+| **[SIG] Signatures** | Identity: certificates, host keys, login keys | Only at the moment of an attack | SSH: hybrid `ssh-mldsa44-ed25519` keys where both ends run OpenSSH 10.6+. Certificates and DKIM: the strongest classical keys (ECDSA P-384, RSA-3072+) until post-quantum ones are offered |
 
 Hybrid key exchange is already in OpenSSL 3.5+ and OpenSSH 9.0+. On most
 current servers it's a configuration change, not a project. pq-audit tells you
@@ -50,7 +50,7 @@ running, so containers with unhelpful names are found too.
 |---|---|---|
 | 1 | **Crypto libraries** | OpenSSL version on the host and inside each container. Can nginx, Apache (mod_ssl), PHP and curl actually do hybrid ML-KEM? |
 | 2 | **SSH** | The key exchanges sshd offers (from `sshd -T`). A **live test**: does a modern client really get ML-KEM, and what does a classical-only client get? Host key types and sizes. The key types in every user's `authorized_keys` |
-| 3 | **VPN** | WireGuard pre-shared keys (they protect a tunnel even if Curve25519 falls). OpenVPN `tls-crypt`. Notes on Tailscale and IPsec |
+| 3 | **VPN** | WireGuard pre-shared keys (they protect a tunnel even if Curve25519 falls). OpenVPN: hybrid ML-KEM in `tls-groups` (2.7+ with OpenSSL 3.5+) and `tls-crypt`, graded separately. Notes on Tailscale and IPsec |
 | 4 | **Web servers** | **nginx / OpenResty** (`nginx -T`) and **Apache httpd** (every included file). Allowed TLS versions, including Apache's `+`/`-` `SSLProtocol` rules. Group lists (`ssl_ecdh_curve`, `ssl_conf_command Groups`, `SSLOpenSSLConfCmd Groups`), including the **colon trap** (below). Collects every TLS site name |
 | 5 | **Certificates** | Key type and size, signature algorithm, CA chain and expiry for site certificates and certbot / Let's Encrypt folders. certbot's renewal settings: will renewals keep the key type you chose? |
 | 6 | **Live TLS handshakes** | For each site found (or `--probe` target): Is the hybrid negotiated? Is an X25519-only client steered to the hybrid? What does a non-post-quantum client get? Is static-RSA key exchange (no forward secrecy) accepted? TLS 1.0/1.1? Which certificate is served? |
@@ -71,7 +71,7 @@ and confirms it with a live handshake.
 
 ```
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ pq-audit 2.0.0  ·  post-quantum readiness audit  ·  read-only                │
+│ pq-audit 2.1.0  ·  post-quantum readiness audit  ·  read-only                │
 │ host  web1.example.org  ·  Debian GNU/Linux 13 (trixie)                      │
 │ user  root  ·  docker: 6 containers  ·  2026-12-07 23:28 UTC                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -91,27 +91,38 @@ and confirms it with a live handshake.
   ✖ [KEX] legacy.example.org: NO TLS 1.3: classical TLS 1.2 (P-256) · STATIC-RSA AES128-GCM-SHA256 accepted · TLS 1.1 accepted · cert RSA-2048
 
 ╭─ Summary  ·  web1.example.org ───────────────────────────────────────────────╮
-│ Section                           OK   WARN   RISK                           │
-│ 1 Crypto libraries                 4      0      0   ✔                       │
-│ 2 SSH                              3      1      0   ▲                       │
-│ 6 Live TLS handshakes              1      0      1   ✖                       │
+│ Section                      OK  WARN  RISK NOT CHKD                         │
+│ 1 Crypto libraries            4     0     0        0  ✔                      │
+│ 2 SSH                         3     1     0        0  ▲                      │
+│ 6 Live TLS handshakes         1     0     1        1  ✖                      │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ ✖ Key exchange : classical paths found: fix first (1)                        │
 │ ▲ Signatures   : smaller classical keys to upgrade (1)                       │
 │ ✔ Configuration: nothing found                                               │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Readiness ████████████████████████████░░░░░░░░░░░░  70%                      │
-│ 8 ok   1 warn   1 risk                                                       │
+│ 8 ok   1 warn   1 risk   1 not checked                                       │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 
 What to do, most important first
   ✖  1. [KEX] Enable TLS 1.3 on legacy.example.org: hybrid key exchange needs it
   ✖  2. [KEX] Disable static-RSA cipher suites on legacy.example.org (allow ECDHE suites only)
   ✖  3. [KEX] Turn off TLS 1.0/1.1 on legacy.example.org
-  ▲  4. [SIG] Add an ECDSA P-384 host key (ssh-keygen -t ecdsa -b 384); retire 256-bit/RSA-2048 host keys once clients know the new one
+  ▲  4. [SIG] Retire the weak host keys (ECDSA P-256, Ed25519): remove their HostKey lines from sshd_config or sshd_config.d and restart sshd, keeping RSA-3072. Check first that your clients already know the stronger key, or they will see a host key change
 
 pq-audit changed nothing on this system.
 ```
+
+### Score and "not checked"
+
+The readiness score is worked out from what was graded: OK findings against
+warnings, with each risk counting three times. It says nothing about what
+wasn't looked at, so the report lists that separately: a **not checked** line
+says what couldn't be inspected and why (not root, `--no-net`, a site beyond
+`--sites`, Podman or LXC containers, an OpenVPN setting only its log can
+confirm). The summary counts them per section, and the JSON lists them under
+`not_checked`. A missing service is reported as missing; an uninspected one as
+not checked. If nothing was graded, there is no score.
 
 In a terminal the report is in colour, and a spinner shows what's being read
 or probed. It uses plain ASCII instead of box-drawing characters when the
@@ -172,7 +183,7 @@ sudo -E ./pq-audit.sh --only db
 | `0` | Nothing worse than OK |
 | `1` | Warnings |
 | `2` | Risks |
-| `64` | Bad usage |
+| `64` | Bad usage, including an unknown section name in `--only` / `--skip` |
 
 That makes it easy to run from cron or CI and alert on a non-zero result.
 
@@ -210,13 +221,15 @@ As with any script you run as root, read it first. It's one file.
 - It audits what it can see from one machine. A reverse proxy, CDN or load
   balancer in front of your sites is a separate system: run pq-audit there, or
   `--probe` your public hostnames.
-- Only Docker containers are inspected (not Podman or LXC from the inside). For
-  other containers, run pq-audit inside them.
+- Only Docker containers are inspected (not Podman or LXC from the inside).
+  Running Podman and LXC/Proxmox containers are listed as not checked: run
+  pq-audit inside them.
 - Caddy, HAProxy, Traefik, lighttpd and mail servers are noted if running, but
   only tested through `--probe`.
-- There are no post-quantum signatures to recommend yet for web PKI, SSH or
-  DKIM. For [SIG] findings, the advice is the strongest classical option
-  available today.
+- Post-quantum signatures exist for SSH only: OpenSSH 10.6 (October 2026)
+  added the hybrid `ssh-mldsa44-ed25519`. Both ends need 10.6+, so keep a
+  classical key alongside it. Web PKI, DKIM and DNSSEC have none yet; there the
+  advice is the strongest classical option available today.
 - The MySQL 8.x paths follow MySQL's documented behaviour. They've been tested
   less than the MariaDB ones; reports are welcome.
 
@@ -228,8 +241,10 @@ Issues and pull requests are welcome, especially:
 - false positives;
 - other web servers to audit in depth.
 
-Please run `bash -n pq-audit.sh` and [ShellCheck](https://www.shellcheck.net/)
-before sending changes.
+Please run `bash -n pq-audit.sh`, `tests/run.sh` and
+[ShellCheck](https://www.shellcheck.net/) before sending changes. The tests are
+offline: sample config lines and command lines with known answers, no root,
+network or Docker needed. They also run in GitHub Actions on request.
 
 ## Licence
 

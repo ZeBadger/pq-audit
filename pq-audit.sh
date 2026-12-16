@@ -11,12 +11,12 @@
 #
 # Run `pq-audit.sh --help` for options.
 
-VERSION="2.0.0"
+VERSION="2.1.0"
 set -uo pipefail
 umask 077
 
 usage() { cat <<'EOF'
-pq-audit 2.0.0 - read-only post-quantum readiness audit for Linux servers
+pq-audit 2.1.0 - read-only post-quantum readiness audit for Linux servers
 
 Usage: sudo ./pq-audit.sh [options]
 
@@ -24,7 +24,7 @@ Finds what runs on the host and in its Docker containers (nginx/OpenResty,
 Apache httpd, MariaDB/MySQL, PHP, WireGuard, OpenSSH, certbot) and checks:
   1 libs   crypto libraries: can they do hybrid ML-KEM key exchange?
   2 ssh    OpenSSH key exchange (live test), host keys, authorized_keys types
-  3 vpn    WireGuard pre-shared keys, OpenVPN tls-crypt, others
+  3 vpn    WireGuard pre-shared keys, OpenVPN hybrid TLS and tls-crypt, others
   4 web    nginx and Apache TLS settings: protocols, group list, the "colon trap"
   5 certs  certificate key types, CA chain, expiry, certbot renewal settings
   6 tls    live handshakes per site: hybrid?, downgrade, static RSA, TLS 1.0/1.1
@@ -32,7 +32,9 @@ Apache httpd, MariaDB/MySQL, PHP, WireGuard, OpenSSH, certbot) and checks:
   8 app    application code: disabled TLS checks, JWT algorithms, weak RSA keys
   9 dns    DKIM key sizes and DNSSEC algorithms
 
-Severity: RISK = fix first, WARN = plan it, OK = fine.
+Severity: RISK = fix first, WARN = plan it, OK = fine. "Not checked" lines
+say what pq-audit couldn't look at (and why), so a missing service and an
+uninspected one never look the same.
 Tags: [KEX] key exchange - protects traffic that could be recorded now and
             decrypted later, so it matters today
       [SIG] signatures and identity (certificates, host and login keys) -
@@ -53,6 +55,7 @@ Options:
   --domains LIST       domains for DKIM/DNSSEC (default: derived from site names)
   --selectors LIST     DKIM selectors to try (default: common ones)
   --only LIST          run only these sections, e.g. --only ssh,tls
+                       (names: libs ssh vpn web certs tls db app dns)
   --skip LIST          skip these sections
   --no-net             no network: skip live handshakes and DNS lookups
   --report FILE        also write a plain-text report to FILE
@@ -118,6 +121,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$MAX_SITES" in ''|*[!0-9]*) die_usage "--sites needs a number" ;; esac
+SECTIONS="libs ssh vpn web certs tls db app dns"
+check_sections() { # OPTION ",LIST,"
+  local s
+  IFS=',' read -r -a _secs <<< "$2"
+  for s in ${_secs[@]+"${_secs[@]}"}; do
+    [ -z "$s" ] && continue
+    [[ " $SECTIONS " == *" $s "* ]] || die_usage "$1: unknown section '$s' (sections: ${SECTIONS// /, })"
+  done
+}
+[ -n "$ONLY" ] && check_sections --only "$ONLY"
+[ -n "$SKIP" ] && check_sections --skip "$SKIP"
 [ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "pq-audit needs bash 4 or later" >&2; exit 64; }
 
 if [ -n "$REPORT" ]; then : > "$REPORT" 2>/dev/null || die_usage "cannot write $REPORT"; fi
@@ -192,7 +206,8 @@ box_row() {
 # ---------------------------------------------------------------------------
 TOTAL=9; CUR_SEC=0
 declare -a F_SEC=() F_SEV=() F_TAG=() F_MSG=() A_SEV=() A_TAG=() A_MSG=()
-declare -A SEC_TITLE=() SEC_OK=() SEC_WARN=() SEC_RISK=() SEC_RAN=()
+declare -A SEC_TITLE=() SEC_OK=() SEC_WARN=() SEC_RISK=() SEC_RAN=() SEC_NC=()
+declare -a NC_SEC=() NC_MSG=()
 
 finding() { # SEV TAG MESSAGE [ACTION]
   local sev=$1 tag=$2 msg=$3 act=${4:-} sym col
@@ -210,6 +225,11 @@ ok()   { finding OK "$@"; }
 warn() { finding WARN "$@"; }
 risk() { finding RISK "$@"; }
 info()   { _p "  ${C_DIM}${S_INFO}${C_RST} $*" "  ${S_INFO} $*"; }
+# notchecked MESSAGE: something pq-audit could not inspect (not a pass, not a fail)
+notchecked() {
+  NC_SEC+=("$CUR_SEC"); NC_MSG+=("$*"); SEC_NC[$CUR_SEC]=$(( ${SEC_NC[$CUR_SEC]:-0} + 1 ))
+  _p "  ${C_WARN}${S_SKIP}${C_RST} ${C_DIM}not checked:${C_RST} $*" "  ${S_SKIP} not checked: $*"
+}
 detail() { _p "        ${C_DIM}$*${C_RST}" "        $*"; }
 sub()    { _p "    ${C_B}$*${C_RST}" "    $*"; }
 
@@ -336,6 +356,16 @@ grade_key() { # FAMILY BITS   (FAMILY: RSA EC ED25519 ED448 DSA SK-ECDSA SK-ED25
   local fam=${1^^} bits=${2:-0}
   case "$bits" in ''|*[!0-9]*) bits=0 ;; esac
   case "$fam" in
+    *MLDSA*|*ML-DSA*|*SLH-DSA*)
+          local lvl; lvl=$(grep -oE '(ML-?DSA-?)[0-9]+' <<<"$fam" | grep -oE '[0-9]+$' | head -1)
+          case "$fam" in
+            *SLH-DSA*) G_LABEL="SLH-DSA (post-quantum)" ;;
+            *25519*)   G_LABEL="ML-DSA-${lvl:-?} + Ed25519 (hybrid post-quantum)" ;;
+            *)         G_LABEL="ML-DSA-${lvl:-?} (post-quantum)" ;;
+          esac
+          G_SEV=OK
+          # the pre-10.6 experimental names (…@openssh.com) are gone from OpenSSH 10.6
+          case "$fam" in *@OPENSSH.COM*) G_LABEL="$G_LABEL, experimental pre-10.6 type"; G_SEV=WARN ;; esac ;;
     RSA*) G_LABEL="RSA-$bits"
           if   [ "$bits" -lt 2048 ]; then G_SEV=RISK
           elif [ "$bits" -lt 3072 ]; then G_SEV=WARN
@@ -352,7 +382,6 @@ grade_key() { # FAMILY BITS   (FAMILY: RSA EC ED25519 ED448 DSA SK-ECDSA SK-ED25
     DSA*)    G_LABEL="DSA-$bits"; G_SEV=RISK ;;
     SK-ECDSA*|ECDSA-SK) G_LABEL="ECDSA P-256 security key"; G_SEV=WARN ;;
     SK-ED25519*|ED25519-SK) G_LABEL="Ed25519 security key"; G_SEV=WARN ;;
-    ML-DSA*|MLDSA*|SLH-DSA*) G_LABEL="$1 (post-quantum)"; G_SEV=OK ;;
     *) G_LABEL="${1:-unknown} ${bits}"; G_SEV=WARN ;;
   esac
 }
@@ -531,6 +560,34 @@ sshkey_type() { # ssh-keygen -l line -> "FAMILY BITS"
     *) echo "$typ $bits" ;;
   esac
 }
+# key type name (ssh-rsa, ssh-mldsa44-ed25519, ...) -> "FAMILY BITS", for keys
+# this host's ssh-keygen is too old to read (bits unknown for RSA/ECDSA there)
+sshkey_type_name() {
+  case "$1" in
+    ssh-rsa) echo "RSA 0" ;; ssh-dss) echo "DSA 0" ;; ssh-ed25519) echo "ED25519 256" ;;
+    ecdsa-sha2-nistp*) echo "EC ${1#ecdsa-sha2-nistp}" ;;
+    sk-ecdsa*) echo "SK-ECDSA 256" ;; sk-ssh-ed25519*) echo "SK-ED25519 256" ;;
+    *) echo "${1#ssh-} 0" ;;
+  esac
+}
+# an authorized_keys line (options and comment allowed) -> "TYPE BASE64"
+ak_key() { grep -oE '(ssh-(rsa|ed25519|dss)|ssh-(ml|slh)dsa[a-z0-9@.-]*|ecdsa-sha2-nistp(256|384|521)|sk-[a-z0-9@.-]+) AAAA[A-Za-z0-9+/=]+' <<<"$1" | head -1; }
+# "TYPE BASE64" or a .pub file -> "FAMILY BITS"
+sshkey_family() { # -k KEYTEXT | -f FILE
+  local line typ
+  if [ "$1" = -f ]; then line=$(ssh-keygen -lf "$2" 2>/dev/null); typ=$(awk '{print $1; exit}' "$2" 2>/dev/null)
+  else line=$(ssh-keygen -lf - <<<"$2" 2>/dev/null); typ=${2%% *}; fi
+  if [ -n "$line" ]; then sshkey_type "$line"; elif [ -n "$typ" ]; then sshkey_type_name "$typ"; else return 1; fi
+}
+# hostkey_advice "STRONG KEYS" "WEAK KEYS": what to do about weak host keys,
+# depending on whether the server already has a strong one
+hostkey_advice() {
+  if [ -n "$1" ]; then
+    printf 'Retire the weak host keys (%s): remove their HostKey lines from sshd_config or sshd_config.d and restart sshd, keeping %s. Check first that your clients already know the stronger key, or they will see a host key change' "$2" "$1"
+  else
+    printf 'Add an ECDSA P-384 host key (ssh-keygen -t ecdsa -b 384), or with OpenSSH 10.6+ an ssh-mldsa44-ed25519 one alongside it; retire the weak ones (%s) once clients know the new key' "$2"
+  fi
+}
 worst() { # list of severities -> worst
   local w=OK s; for s in "$@"; do case $s in RISK) w=RISK ;; WARN) [ $w = OK ] && w=WARN ;; esac; done; echo $w
 }
@@ -538,7 +595,14 @@ worst() { # list of severities -> worst
 sec_ssh() {
   section 2 ssh "SSH"
   local sshd; sshd=$(command -v sshd 2>/dev/null || { [ -x /usr/sbin/sshd ] && echo /usr/sbin/sshd; })
-  if have ssh; then info "client: $(ssh -V 2>&1)"; fi
+  if have ssh; then
+    info "client: $(ssh -V 2>&1)"
+    if ssh -Q key 2>/dev/null | grep -c '^ssh-mldsa44-ed25519$' >/dev/null; then
+      info "this OpenSSH can use hybrid post-quantum keys (ssh-mldsa44-ed25519): add them, keeping a P-384 key for older clients"
+    else
+      info "this OpenSSH has no post-quantum keys: ssh-mldsa44-ed25519 needs 10.6+; until then P-384 / RSA-3072+ is the best stopgap"
+    fi
+  fi
   if [ -z "$sshd" ]; then info "no OpenSSH server installed"; return; fi
   if ! pgrep -x sshd >/dev/null 2>&1 && ! pgrep -f 'sshd:' >/dev/null 2>&1 && ! systemctl is-active --quiet ssh.socket 2>/dev/null; then
     info "sshd is installed but not running"
@@ -546,7 +610,7 @@ sec_ssh() {
   local T="" kex pq cl port
   [ $IS_ROOT = 1 ] && T=$(tmo 10 "$sshd" -T 2>/dev/null)
   if [ -z "$T" ]; then
-    info "run as root to read the effective sshd settings (sshd -T)"
+    notchecked "sshd's effective settings (sshd -T needs root)"
   else
     kex=$(awk '/^kexalgorithms /{print $2; exit}' <<<"$T")
     pq=$(tr ',' '\n' <<<"$kex" | grep -E 'mlkem|sntrup' | paste -sd, -)
@@ -557,7 +621,7 @@ sec_ssh() {
       else info "classical key exchange disabled: clients without PQ support can't connect"; fi
     else
       risk KEX "sshd offers only classical key exchange ($kex)" \
-           "Upgrade OpenSSH (9.0+ has sntrup761x25519, 10.0+ mlkem768x25519) and keep them in KexAlgorithms"
+           "Upgrade OpenSSH (9.0+ has sntrup761x25519, 9.9+ mlkem768x25519, 10.0+ prefers it by default) and keep them in KexAlgorithms"
     fi
     port=$(awk '/^port /{print $2; exit}' <<<"$T")
   fi
@@ -593,21 +657,21 @@ sec_ssh() {
   fi
 
   # host keys
-  local hk f line ft sevs=() labels=() worstlabel=""
+  local hk f line ft sevs=() labels=() strong=() weak=()
   hk=$( { [ -n "$T" ] && awk '/^hostkey /{print $2 ".pub"}' <<<"$T"; } || true)
   [ -z "$hk" ] && hk=$(ls /etc/ssh/ssh_host_*_key.pub 2>/dev/null)
   for f in $hk; do
     [ -r "$f" ] || continue
-    line=$(ssh-keygen -lf "$f" 2>/dev/null) || continue
-    ft=$(sshkey_type "$line"); grade_key ${ft}
+    ft=$(sshkey_family -f "$f") || continue; grade_key ${ft}
     sevs+=("$G_SEV"); labels+=("$G_LABEL$( [ "$G_SEV" = OK ] || printf ' (weak)')")
+    if [ "$G_SEV" = OK ]; then strong+=("$G_LABEL"); else weak+=("$G_LABEL"); fi
   done
   if [ ${#sevs[@]} -gt 0 ]; then
     local w; w=$(worst "${sevs[@]}")
     case $w in
       OK) ok SIG "host keys: $(join_by ', ' "${labels[@]}")" ;;
       *)  finding "$w" SIG "host keys: $(join_by ', ' "${labels[@]}")" \
-            "Add an ECDSA P-384 host key (ssh-keygen -t ecdsa -b 384); retire 256-bit/RSA-2048 host keys once clients know the new one" ;;
+            "$(hostkey_advice "$(join_by ', ' ${strong[@]+"${strong[@]}"})" "$(join_by ', ' "${weak[@]}")")" ;;
     esac
   fi
 
@@ -618,10 +682,9 @@ sec_ssh() {
       [ -r "$ak" ] && [ -s "$ak" ] || continue
       declare -A cnt=(); local s=() k lbl
       while IFS= read -r line; do
-        k=$(grep -oE '(ssh-(rsa|ed25519|dss)|ecdsa-sha2-nistp(256|384|521)|sk-[a-z0-9@.-]+) [A-Za-z0-9+/=]+' <<<"$line" | head -1)
+        k=$(ak_key "$line")
         [ -n "$k" ] || continue
-        line=$(ssh-keygen -lf - <<<"$k" 2>/dev/null) || continue
-        ft=$(sshkey_type "$line"); grade_key ${ft}
+        ft=$(sshkey_family -k "$k") || continue; grade_key ${ft}
         lbl="$G_LABEL"; cnt[$lbl]=$(( ${cnt[$lbl]:-0} + 1 )); s+=("$G_SEV")
       done < <(grep -vE '^[[:space:]]*(#|$)' "$ak")
       [ ${#s[@]} -gt 0 ] || { unset cnt; continue; }
@@ -632,24 +695,71 @@ sec_ssh() {
       case $w in
         OK) ok SIG "$user: $(join_by ', ' "${parts[@]}")  ($ak)" ;;
         *)  finding "$w" SIG "$user: $(join_by ', ' "${parts[@]}")  ($ak)" \
-              "Replace RSA-2048 / 256-bit login keys with ECDSA P-384 (ssh-keygen -t ecdsa -b 384) or RSA-3072+" ;;
+              "Replace RSA-2048 / 256-bit login keys with ECDSA P-384 (ssh-keygen -t ecdsa -b 384) or RSA-3072+; with OpenSSH 10.6+ at both ends, ssh-mldsa44-ed25519 is post-quantum" ;;
       esac
       unset cnt
     done
   done < <(getent passwd 2>/dev/null || cat /etc/passwd)
-  [ $n -eq 0 ] && info "no readable authorized_keys files$( [ $IS_ROOT = 1 ] || printf ' (run as root to see every account)')"
-  info "no OpenSSH release signs with post-quantum keys yet: P-384 / RSA-3072+ is the best available stopgap"
+  if [ $n -eq 0 ]; then
+    if [ $IS_ROOT = 1 ]; then info "no authorized_keys files"; else notchecked "other accounts' authorized_keys (run as root)"; fi
+  elif [ $IS_ROOT = 0 ]; then notchecked "other accounts' authorized_keys (run as root)"; fi
 }
 
 # ---------------------------------------------------------------------------
 # 3. VPN
 # ---------------------------------------------------------------------------
+# ovpn_versions "openvpn --version output": sets OV (2.7.0) and OV_LIB (OpenSSL 3.5.1)
+ovpn_versions() {
+  OV=$(sed -n 's/^OpenVPN \([0-9][0-9.]*\).*/\1/p' <<<"$1" | head -1)
+  OV_LIB=$(sed -n 's/^library versions: *\([^,]*\).*/\1/p' <<<"$1" | head -1 | sed 's/ [0-9]* [A-Z][a-z][a-z] [0-9]*$//')
+}
+# ovpn_grade CONF OPENVPN_VERSION LIBRARY: LIBRARY is "OpenSSL 3.5.1", "mbed TLS 3.6.0", ...
+# Two separate protections: hybrid ML-KEM in the TLS handshake (OpenVPN 2.7+
+# with OpenSSL 3.5+), and tls-crypt, a pre-shared symmetric key around the
+# control channel, which keeps recorded traffic safe while that key stays secret.
+ovpn_grade() {
+  local c=$1 ov=$2 lib=$3 groups first cap=0 hyb=0 libv
+  libv=$(sed -n 's/^OpenSSL \([0-9][0-9.]*\).*/\1/p' <<<"$lib")
+  [ -n "$ov" ] && ver_ge "$ov" 2.7 && [ -n "$libv" ] && ver_ge "$libv" 3.5 && cap=1
+  local what="OpenVPN ${ov:-?} with ${lib:-an unknown library}"
+  groups=$(awk 'tolower($1)=="tls-groups"{print $2; exit}' "$c" 2>/dev/null)
+  if [ -n "$groups" ]; then
+    first=$(canon_group "${groups%%:*}")
+    if [[ ${groups,,} == *mlkem* ]]; then
+      if [ $cap = 0 ]; then
+        warn KEX "OpenVPN $c: tls-groups asks for ML-KEM, but $what can't negotiate it" \
+             "Upgrade to OpenVPN 2.7+ built with OpenSSL 3.5+ at both ends so tls-groups X25519MLKEM768 takes effect"
+      elif is_pq_group "$first"; then hyb=1; ok KEX "OpenVPN $c: hybrid ML-KEM first in tls-groups ($groups)"
+      else hyb=1; warn KEX "OpenVPN $c: tls-groups '$groups' lists a classical group before the hybrid" "List X25519MLKEM768 first in OpenVPN tls-groups ($c)"; fi
+    elif [ $cap = 1 ]; then
+      risk KEX "OpenVPN $c: tls-groups '$groups' has no hybrid group, which shuts out ML-KEM" "Put X25519MLKEM768 first in OpenVPN tls-groups ($c), e.g. tls-groups X25519MLKEM768:X25519"
+    else
+      warn KEX "OpenVPN $c: classical key exchange only ($what; tls-groups '$groups')" "Upgrade to OpenVPN 2.7+ with OpenSSL 3.5+ and use tls-groups X25519MLKEM768:X25519"
+    fi
+  elif [ $cap = 1 ]; then
+    notchecked "whether OpenVPN $c negotiates a hybrid: no tls-groups set, so the build's default list applies (the connection log shows the group; tls-groups X25519MLKEM768:X25519 makes it certain)"
+  else
+    warn KEX "OpenVPN $c: classical key exchange only ($what)" "Upgrade to OpenVPN 2.7+ with OpenSSL 3.5+ at both ends for hybrid ML-KEM, and use tls-groups X25519MLKEM768:X25519"
+  fi
+  if grep -qE '^[[:space:]]*(tls-crypt|tls-crypt-v2)\b' "$c" 2>/dev/null; then
+    ok KEX "OpenVPN $c uses tls-crypt (a symmetric outer layer: safe while its pre-shared key stays secret)"
+  elif [ $hyb = 1 ]; then
+    info "OpenVPN $c has no tls-crypt: optional with the hybrid in place, but it also hides the handshake"
+  else
+    warn KEX "OpenVPN $c has no tls-crypt: its handshake and data keys rest on classical TLS" "Add tls-crypt (or tls-crypt-v2) to OpenVPN: a symmetric layer recorded traffic can't be stripped from"
+  fi
+  return 0
+}
+
 sec_vpn() {
   section 3 vpn "VPN"
   local t i n none found=0
   for t in ${WG_T[@]+"${WG_T[@]}"}; do
     local ifs; ifs=$(cx "$t" wg show interfaces 2>/dev/null)
-    if [ -z "$ifs" ]; then info "WireGuard ($(where_label "$t")): no interfaces visible$( [ $IS_ROOT = 1 ] || printf ' (needs root)')"; continue; fi
+    if [ -z "$ifs" ]; then
+      if [ $IS_ROOT = 1 ]; then info "WireGuard ($(where_label "$t")): no interfaces"; else notchecked "WireGuard ($(where_label "$t")): wg show needs root"; fi
+      continue
+    fi
     for i in $ifs; do
       found=1
       n=$(cx "$t" wg show "$i" peers 2>/dev/null | grep -c .)
@@ -663,15 +773,18 @@ sec_vpn() {
     done
   done
   if have tailscale; then found=1; info "Tailscale found: its WireGuard tunnels use Curve25519 key exchange without a pre-shared key; check the vendor's post-quantum plans"; fi
-  local ovpn; ovpn=$(ls /etc/openvpn/*.conf /etc/openvpn/server/*.conf /etc/openvpn/*.ovpn 2>/dev/null)
+  local ovpn; ovpn=$(ls /etc/openvpn/*.conf /etc/openvpn/server/*.conf /etc/openvpn/client/*.conf /etc/openvpn/*.ovpn 2>/dev/null)
   if [ -n "$ovpn" ]; then
     found=1
     local c
-    for c in $ovpn; do
-      if grep -qE '^[[:space:]]*(tls-crypt|tls-crypt-v2)\b' "$c" 2>/dev/null; then ok KEX "OpenVPN $c uses tls-crypt (a symmetric outer layer)"
-      else warn KEX "OpenVPN $c has no tls-crypt: its handshake and data keys rest on classical TLS" "Add tls-crypt (or tls-crypt-v2) to OpenVPN: a symmetric layer recorded traffic can't be stripped from"; fi
-    done
+    OV=""; OV_LIB=""
+    have openvpn && ovpn_versions "$(tmo 10 openvpn --version 2>/dev/null)"
+    for c in $ovpn; do ovpn_grade "$c" "$OV" "$OV_LIB"; done
   fi
+  local oc
+  for oc in $(containers_running openvpn | uniq_lines); do
+    found=1; notchecked "OpenVPN in container $oc: run pq-audit inside it to see its settings"
+  done
   if have swanctl || have ipsec; then found=1; info "strongSwan found: version 6 supports ML-KEM in IKEv2 proposals (e.g. aes256gcm16-prfsha384-x25519-ke1_mlkem768)"; fi
   [ $found = 0 ] && info "no VPN found (WireGuard, OpenVPN, strongSwan, Tailscale)"
   return 0
@@ -984,7 +1097,7 @@ certbot_settings() {
 
 sec_certs() {
   section 5 certs "Certificates"
-  if ! have openssl; then info "no openssl command: can't read certificates"; return; fi
+  if ! have openssl; then notchecked "certificates (no openssl command)"; return; fi
   load_web_confs
   local s t port nm cert key f idx=0 seenpath=""
   declare -A done_path=()
@@ -1102,10 +1215,10 @@ probe_site() { # ADDR SNI LABEL
 
 sec_tls() {
   section 6 tls "Live TLS handshakes"
-  if [ "$NO_NET" = 1 ]; then info "skipped (--no-net)"; return; fi
-  if ! have openssl; then info "no openssl command: can't run handshakes"; return; fi
+  if [ "$NO_NET" = 1 ]; then notchecked "live handshakes (--no-net)"; return; fi
+  if ! have openssl; then notchecked "live handshakes (no openssl command)"; return; fi
   load_web_confs
-  [ "$HOST_HYBRID" = 1 ] || info "this host's openssl has no ML-KEM, so it can't test for hybrids; run from a host with OpenSSL 3.5+ or use --probe from one"
+  [ "$HOST_HYBRID" = 1 ] || notchecked "whether sites negotiate a hybrid: this host's openssl has no ML-KEM; run from a host with OpenSSL 3.5+ or use --probe from one"
   local s t port nm cert key addr ip count=0
   declare -A done_n=() addr_for=()
   for s in ${SITES[@]+"${SITES[@]}"}; do
@@ -1121,7 +1234,7 @@ sec_tls() {
     count=$((count+1))
   done
   local total_sites=${#SITES[@]}
-  [ "$total_sites" -gt "$count" ] && [ "$MAX_SITES" -gt 0 ] && info "probed $count site name(s); raise --sites to test more"
+  [ "$total_sites" -gt "$count" ] && notchecked "$((total_sites - count)) of $total_sites site name(s) (limit --sites $MAX_SITES; raise it to test more)"
   local p h pt
   for p in ${PROBES[@]+"${PROBES[@]}"}; do
     h=${p%:*}; pt=${p##*:}; [ "$h" = "$p" ] && pt=443
@@ -1274,8 +1387,8 @@ base_domain() { # crude registrable-domain guess
 }
 sec_dns() {
   section 9 dns "DNS and mail"
-  if [ "$NO_NET" = 1 ]; then info "skipped (--no-net)"; return; fi
-  if ! have dig; then info "dig not installed (dnsutils / bind-utils): skipping DKIM and DNSSEC"; return; fi
+  if [ "$NO_NET" = 1 ]; then notchecked "DKIM and DNSSEC (--no-net)"; return; fi
+  if ! have dig; then notchecked "DKIM and DNSSEC (dig not installed: dnsutils / bind-utils)"; return; fi
   local doms=() s src=""
   if [ -n "$DOMAINS" ]; then IFS=',' read -r -a doms <<< "$DOMAINS"
   else
@@ -1328,6 +1441,9 @@ sec_dns() {
 # ---------------------------------------------------------------------------
 # run
 # ---------------------------------------------------------------------------
+# tests/run.sh sources the script with PQ_AUDIT_TEST=1 to call the functions
+# above on sample input; it stops here, before any section runs
+if [ "${PQ_AUDIT_TEST:-0}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
 want libs  && sec_libs
 want ssh   && sec_ssh
 want vpn   && sec_vpn
@@ -1337,6 +1453,31 @@ want tls   && sec_tls
 want db    && sec_db
 want app   && sec_app
 want dns   && sec_dns
+
+# ---------------------------------------------------------------------------
+# what this run could not look inside
+# ---------------------------------------------------------------------------
+CUR_SEC=0
+OUTSIDE=()
+if [ "$NO_DOCKER" = 0 ] && [ "$DOCKER" = 0 ] && have docker; then
+  OUTSIDE+=("Docker containers: docker ps failed (run as root or in the docker group)")
+fi
+if have podman; then
+  n_pod=$(tmo 10 podman ps -q 2>/dev/null | grep -c .)
+  [ "${n_pod:-0}" -gt 0 ] && OUTSIDE+=("$n_pod running Podman container(s): pq-audit reads Docker only; run it inside them")
+fi
+if have pct && [ $IS_ROOT = 1 ]; then
+  n_lxc=$(tmo 15 pct list 2>/dev/null | awk 'NR>1 && $2=="running"' | grep -c .)
+  [ "${n_lxc:-0}" -gt 0 ] && OUTSIDE+=("$n_lxc running Proxmox container(s): each is its own system; run pq-audit inside them")
+elif have lxc-ls; then
+  n_lxc=$(tmo 15 lxc-ls --running 2>/dev/null | wc -w)
+  [ "${n_lxc:-0}" -gt 0 ] && OUTSIDE+=("$n_lxc running LXC container(s): each is its own system; run pq-audit inside them")
+fi
+if [ ${#OUTSIDE[@]} -gt 0 ]; then
+  _p "" ""
+  _p "${C_B}Not inspected by this run${C_RST}" "Not inspected by this run"
+  for m in "${OUTSIDE[@]}"; do notchecked "$m"; done
+fi
 
 # ---------------------------------------------------------------------------
 # summary
@@ -1353,17 +1494,22 @@ done
 
 _s "" ""
 box_top "Summary  $MID  $HOSTNAME_S"
-hdrp=$(printf '%-30s %5s %6s %6s   %s' "Section" "OK" "WARN" "RISK" "")
+hdrp=$(printf '%-26s %4s %5s %5s %8s  %s' "Section" "OK" "WARN" "RISK" "NOT CHKD" "")
 box_row "${C_DIM}${hdrp}${C_RST}" "$hdrp"
 for n in $(seq 1 $TOTAL); do
   [ -n "${SEC_RAN[$n]:-}" ] || continue
-  o=${SEC_OK[$n]:-0}; w=${SEC_WARN[$n]:-0}; r=${SEC_RISK[$n]:-0}
+  o=${SEC_OK[$n]:-0}; w=${SEC_WARN[$n]:-0}; r=${SEC_RISK[$n]:-0}; u=${SEC_NC[$n]:-0}
   if [ "$r" -gt 0 ]; then sym=$S_RISK; col=$C_RISK; elif [ "$w" -gt 0 ]; then sym=$S_WARN; col=$C_WARN; elif [ "$o" -gt 0 ]; then sym=$S_OK; col=$C_OK; else sym=$S_SKIP; col=$C_DIM; fi
   name="$n ${SEC_TITLE[$n]}"
-  plain=$(printf '%-30s %5s %6s %6s   %s' "$name" "$o" "$w" "$r" "$sym")
-  colr=$(printf '%-30s %s%5s%s %s%6s%s %s%6s%s   %s%s%s' "$name" "$C_OK" "$o" "$C_RST" "$( [ "$w" -gt 0 ] && printf '%s' "$C_WARN")" "$w" "$C_RST" "$( [ "$r" -gt 0 ] && printf '%s' "$C_RISK")" "$r" "$C_RST" "$col" "$sym" "$C_RST")
+  name=${name:0:26}
+  plain=$(printf '%-26s %4s %5s %5s %8s  %s' "$name" "$o" "$w" "$r" "$u" "$sym")
+  colr=$(printf '%-26s %s%4s%s %s%5s%s %s%5s%s %s%8s%s  %s%s%s' "$name" "$C_OK" "$o" "$C_RST" "$( [ "$w" -gt 0 ] && printf '%s' "$C_WARN")" "$w" "$C_RST" "$( [ "$r" -gt 0 ] && printf '%s' "$C_RISK")" "$r" "$C_RST" "$C_DIM" "$u" "$C_RST" "$col" "$sym" "$C_RST")
   box_row "$colr" "$plain"
 done
+if [ ${SEC_NC[0]:-0} -gt 0 ]; then
+  plain=$(printf '%-26s %4s %5s %5s %8s' "outside the sections" "" "" "" "${SEC_NC[0]}")
+  box_row "${C_DIM}${plain}${C_RST}" "$plain"
+fi
 box_sep
 verdict() { # LABEL RISKS WARNS GOODTEXT WARNTEXT RISKTEXT
   local p c
@@ -1376,15 +1522,22 @@ verdict "Key exchange " "$K_RISK" "$K_WARN" "post-quantum hybrid wherever tested
 verdict "Signatures   " "$S_RISKN" "$S_WARNN" "strongest classical keys in use" "smaller classical keys to upgrade" "weak keys to replace"
 verdict "Configuration" "$G_RISKN" "$G_WARNN" "nothing found" "items to tidy" "problems to fix"
 box_sep
-den=$(( T_OK + T_WARN + 3 * T_RISK )); score=100; [ $den -gt 0 ] && score=$(( 100 * T_OK / den ))
-BW=$(( W - 30 )); [ $BW -gt 40 ] && BW=40
-filled=$(( score * BW / 100 ))
-if [ $score -ge 80 ]; then bc=$C_OK; elif [ $score -ge 50 ]; then bc=$C_WARN; else bc=$C_RISK; fi
-bar_p="Readiness $(rep "$BAR_FULL" $filled)$(rep "$BAR_EMPTY" $((BW-filled))) $(printf '%3d%%' $score)"
-bar_c="${C_B}Readiness${C_RST} ${bc}$(rep "$BAR_FULL" $filled)${C_RST}${C_DIM}$(rep "$BAR_EMPTY" $((BW-filled)))${C_RST} ${C_B}$(printf '%3d%%' $score)${C_RST}"
-box_row "$bar_c" "$bar_p"
-cnt_p="$T_OK ok   $T_WARN warn   $T_RISK risk"
-box_row "${C_OK}$T_OK ok${C_RST}   ${C_WARN}$T_WARN warn${C_RST}   ${C_RISK}$T_RISK risk${C_RST}" "$cnt_p"
+# the score covers only what was graded: with nothing graded there is no score,
+# and what couldn't be looked at is counted beside it, never as a pass
+T_NC=${#NC_MSG[@]}
+den=$(( T_OK + T_WARN + 3 * T_RISK )); score=""; [ $den -gt 0 ] && score=$(( 100 * T_OK / den ))
+if [ -n "$score" ]; then
+  BW=$(( W - 30 )); [ $BW -gt 40 ] && BW=40
+  filled=$(( score * BW / 100 ))
+  if [ $score -ge 80 ]; then bc=$C_OK; elif [ $score -ge 50 ]; then bc=$C_WARN; else bc=$C_RISK; fi
+  bar_p="Readiness $(rep "$BAR_FULL" $filled)$(rep "$BAR_EMPTY" $((BW-filled))) $(printf '%3d%%' $score)"
+  bar_c="${C_B}Readiness${C_RST} ${bc}$(rep "$BAR_FULL" $filled)${C_RST}${C_DIM}$(rep "$BAR_EMPTY" $((BW-filled)))${C_RST} ${C_B}$(printf '%3d%%' $score)${C_RST}"
+  box_row "$bar_c" "$bar_p"
+else
+  box_row "${C_B}Readiness${C_RST} ${C_DIM}no score: nothing was graded${C_RST}" "Readiness no score: nothing was graded"
+fi
+cnt_p="$T_OK ok   $T_WARN warn   $T_RISK risk   $T_NC not checked"
+box_row "${C_OK}$T_OK ok${C_RST}   ${C_WARN}$T_WARN warn${C_RST}   ${C_RISK}$T_RISK risk${C_RST}   ${C_DIM}$T_NC not checked${C_RST}" "$cnt_p"
 box_bottom
 
 # actions: risks first, de-duplicated
@@ -1408,7 +1561,8 @@ if [ ${#A_MSG[@]} -gt 0 ]; then
 fi
 _s "" ""
 _s "${C_DIM}Key exchange first: it protects traffic that can be recorded today. Signatures matter at the${C_RST}" "Key exchange first: it protects traffic that can be recorded today. Signatures matter at the"
-_s "${C_DIM}time of an attack; move them to post-quantum ones when your CA and OpenSSH offer them.${C_RST}" "time of an attack; move them to post-quantum ones when your CA and OpenSSH offer them."
+_s "${C_DIM}time of an attack: OpenSSH 10.6+ has post-quantum keys (ssh-mldsa44-ed25519); certificates${C_RST}" "time of an attack: OpenSSH 10.6+ has post-quantum keys (ssh-mldsa44-ed25519); certificates"
+_s "${C_DIM}and DKIM have none to use yet, so the strongest classical keys are the right choice there.${C_RST}" "and DKIM have none to use yet, so the strongest classical keys are the right choice there."
 _s "${C_DIM}pq-audit changed nothing on this system.${C_RST}" "pq-audit changed nothing on this system."
 [ -n "$REPORT" ] && printf '%sreport: %s%s\n' "$C_DIM" "$REPORT" "$C_RST"
 
@@ -1419,7 +1573,13 @@ json_esc() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; s=
 if [ -n "$JSON" ]; then
   {
     printf '{\n  "tool": "pq-audit", "version": "%s", "host": "%s", "time": "%s",\n' "$VERSION" "$(json_esc "$HOSTNAME_S")" "$NOW_S"
-    printf '  "totals": {"ok": %d, "warn": %d, "risk": %d, "score": %d},\n' "$T_OK" "$T_WARN" "$T_RISK" "$score"
+    printf '  "totals": {"ok": %d, "warn": %d, "risk": %d, "not_checked": %d, "score": %s},\n' "$T_OK" "$T_WARN" "$T_RISK" "$T_NC" "${score:-null}"
+    printf '  "not_checked": ['
+    for i in "${!NC_MSG[@]}"; do
+      printf '%s\n    {"section": %d, "message": "%s"}' "$( [ "$i" -gt 0 ] && printf ',')" "${NC_SEC[$i]}" "$(json_esc "${NC_MSG[$i]}")"
+    done
+    [ ${#NC_MSG[@]} -gt 0 ] && printf '\n  '
+    printf '],\n'
     printf '  "findings": [\n'
     for i in "${!F_SEV[@]}"; do
       printf '    {"section": %d, "section_name": "%s", "severity": "%s", "tag": "%s", "message": "%s"}%s\n' \

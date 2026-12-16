@@ -1,0 +1,19 @@
+name: Tests
+
+# manual only: run it from the Actions tab (or gh workflow run Tests)
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax
+        run: bash -n pq-audit.sh && bash -n tests/run.sh
+      - name: Offline tests
+        run: tests/run.sh

@@ -57,6 +57,62 @@ check "comment-only line" "" "$(ak_key "# ssh-rsa is not used here")"
 check "unreadable ML-DSA key falls back to its type name" "mldsa44-ed25519 0" "$(sshkey_family -k "ssh-mldsa44-ed25519 $FAKE")"
 check "type names map to families" "EC 384" "$(sshkey_type_name ecdsa-sha2-nistp384)"
 
+check "ML-DSA-87 + P-384 is OK" "OK|ML-DSA-87 + ECDSA P-384 (hybrid post-quantum)" "$(g 'mldsa87-p384 0')"
+check "ML-DSA-87 key line" "ssh-mldsa87-p384 $FAKE" "$(ak_key "ssh-mldsa87-p384 $FAKE x")"
+
+echo "old Diffie-Hellman in SSH"
+d() { ssh_dh_grade "$1" "$2"; printf '%s|%s' "$DH_SEV" "$DH_WHAT"; }
+check "current defaults: nothing to report" "|" "$(d mlkem768x25519-sha256,curve25519-sha256,ecdh-sha2-nistp384 2047)"
+check "group16 and group18 are fine" "|" "$(d diffie-hellman-group16-sha512,diffie-hellman-group18-sha512 2047)"
+check "group14-sha256 is WARN" "WARN|diffie-hellman-group14-sha256 (2048-bit)" "$(d diffie-hellman-group14-sha256 0)"
+check "group1 is RISK even after a WARN" RISK "$(d diffie-hellman-group14-sha256,diffie-hellman-group1-sha1 0 | cut -d'|' -f1)"
+check "a WARN doesn't hide an earlier RISK" RISK "$(d diffie-hellman-group1-sha1,diffie-hellman-group14-sha256 0 | cut -d'|' -f1)"
+check "group exchange with 2048-bit moduli" "WARN|diffie-hellman-group-exchange-sha256 (moduli from 2048 bits)" "$(d diffie-hellman-group-exchange-sha256 2047)"
+check "group exchange with 3072-bit moduli" "|" "$(d diffie-hellman-group-exchange-sha256 3071)"
+
+echo "saved host keys"
+K="$WORK/known_hosts"; E="AAAAE2VjZHNh"
+k() { known_hosts_scan "$K"; printf '%s/%s %s/%s [%s]' $KH_WEAK $KH_HOSTS $KH_HWEAK $KH_HASHED "$KH_LIST"; }
+printf '%s\n' "# comment" "a.example,10.0.0.1 ssh-ed25519 $E" "a.example ecdsa-sha2-nistp384 $E" "b.example ecdsa-sha2-nistp256 $E" \
+  "b.example ssh-ed25519 $E" "@revoked c.example ssh-ed25519 $E" "@cert-authority *.example ssh-ed25519 $E comment" > "$K"
+check "only the host without a strong key is listed" "1/2 0/0 [b.example]" "$(k)"
+known_hosts_scan "$K"; check "  ...and the CA is kept apart" "ED25519 256" "${KH_CA%$'\n'}"
+printf '%s\n' "|1|aaa=|bbb= ssh-ed25519 $E" "|1|ccc=|ddd= ecdsa-sha2-nistp384 $E" > "$K"
+reset; report_known_hosts me "$K" >/dev/null; check "hashed names, mixed: not checked, no grade" "|1" "$(sevs)|${#NC_MSG[@]}"
+printf '|1|aaa=|bbb= ssh-ed25519 %s' "$E" > "$K"
+reset; report_known_hosts me "$K" >/dev/null; check "hashed names, all weak (no final newline)" "WARN" "$(sevs)"
+
+echo "private login keys"
+mkdir -p "$WORK/ssh"; printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nx\n' > "$WORK/ssh/id_test"
+printf 'ssh-ed25519 %s\n' "$E" > "$WORK/ssh/id_test.pub"; echo "Host *" > "$WORK/ssh/config"
+check "only the private key is found" "$WORK/ssh/id_test" "$(private_keys "$WORK/ssh")"
+if command -v ssh-keygen >/dev/null; then
+  mkdir -p "$WORK/home/.ssh"; ssh-keygen -q -t ecdsa -b 384 -N secret -f "$WORK/home/.ssh/a"; ssh-keygen -q -t ed25519 -N '' -f "$WORK/home/.ssh/b"
+  rm "$WORK/home/.ssh/"*.pub
+  printf 'cert-authority,no-pty %s\n' "$(ssh-keygen -yf "$WORK/home/.ssh/b")" > "$WORK/home/.ssh/authorized_keys"
+  getent() { echo "me:x:1000:1000::$WORK/home:/bin/sh"; }
+  reset; ssh_accounts >/dev/null; unset -f getent; out=$(printf "%s\n" "${F_MSG[@]}")
+  contains "a locked P-384 key is recognised" "1$TIMES ECDSA P-384" "$out"
+  contains "  ...and the Ed25519 one beside it" "1$TIMES Ed25519" "$out"
+  contains "a cert-authority line is reported as a CA" "me: CA keys trusted for logins" "$out"
+fi
+check "CA type from a host certificate" "EC 384" "$(ssh_ca_family ECDSA ecdsa-sha2-nistp384)"
+check "an RSA CA's size isn't guessed" "" "$(ssh_ca_family RSA rsa-sha2-512)"
+
+echo "IPsec"
+i() { ike_grade "$1"; printf '%s|%s' "$IKE_SEV" "$IKE_WHAT"; }
+check "hybrid proposal" "OK|ML-KEM offered" "$(i aes256gcm16-prfsha384-x25519-ke1_mlkem768)"
+check "classical only" "RISK|classical key exchange only" "$(i aes256-sha256-ecp384)"
+check "group 24 is refused even beside ML-KEM" "RISK|old Diffie-Hellman groups (modp2048s256)" "$(i aes256-sha256-modp2048s256,aes256gcm16-x25519-ke1_mlkem768)"
+check "Libreswan spelling" "RISK|old Diffie-Hellman groups (dh23)" "$(i 'aes256-sha2;dh23')"
+check "no key exchange named" "|" "$(i aes256-sha256)"
+printf '%s\n' "conn x" "  ike=aes256-sha256-modp1024!  # old" "  proposals = aes256-x25519" "  leftid=a" > "$WORK/ipsec.conf"
+check "proposals read from a file" "aes256-sha256-modp1024! aes256-x25519" "$(ike_proposals "$WORK/ipsec.conf" | paste -sd' ' -)"
+
+echo "TLS Diffie-Hellman"
+echo "Peer Temp Key: DH, 2048 bits" > "$WORK/tls"; check "DHE size" 2048 "$(dhe_bits "$WORK/tls")"
+echo "Peer Temp Key: ECDH, prime256v1, 256 bits" > "$WORK/tls"; check "ECDHE isn't DHE" "" "$(dhe_bits "$WORK/tls")"
+
 echo "host key advice"
 contains "strong key present: retire the weak ones" "Retire the weak host keys (ECDSA P-256, Ed25519)" \
   "$(hostkey_advice "ECDSA P-384, RSA-3072" "ECDSA P-256, Ed25519")"

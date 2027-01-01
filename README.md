@@ -1,6 +1,11 @@
-# pq-audit
+# pq-audit: post-quantum cryptography audit for Linux servers
 
-**A read-only post-quantum readiness audit for Linux servers.**
+**A read-only post-quantum readiness audit for Linux servers: SSH, TLS,
+certificates, VPN, databases and DNS.**
+
+**Latest version: 2.2.0 (January 2027)**, updated for
+[NIST's accelerated timetable](#nists-dates-2027-2028-and-2032) of 30 December
+2026. See [what's new](#whats-new).
 
 One Bash script. It works out what runs on a server, on the host and inside its
 Docker containers, and checks the cryptography of each part against the
@@ -32,12 +37,35 @@ that risk need different answers.
 | **[KEX] Key exchange** | The keys that encrypt each connection | **Now.** Traffic recorded today can be decrypted later ("harvest now, decrypt later") | Use **hybrid** post-quantum key exchange: `X25519MLKEM768` for TLS, `mlkem768x25519-sha256` / `sntrup761x25519` for SSH |
 | **[SIG] Signatures** | Identity: certificates, host keys, login keys | Only at the moment of an attack | SSH: hybrid `ssh-mldsa44-ed25519` keys where both ends run OpenSSH 10.6+. Certificates and DKIM: the strongest classical keys (ECDSA P-384, RSA-3072+) until post-quantum ones are offered |
 
+### NIST's dates: 2027, 2028 and 2032
+
+On 30 December 2026 NIST
+[brought forward the end of RSA and elliptic curves](https://csrc.nist.gov/News/2026/accelerating-cryptographic-algorithm-transition).
+For classical cryptography used on its own:
+
+| | Deprecated | No longer allowed |
+|---|---|---|
+| Diffie-Hellman with FIPS 186-type parameters (such as IKE groups 22-24) | | **now** |
+| Curves under 384 bits: P-256, Ed25519, X25519 | **now** | after 2027 |
+| RSA, P-384 and larger curves | after 2028 | after 2032 (planned) |
+
+pq-audit answers the practical question behind those dates: **which of my
+servers still use P-256, Ed25519, RSA-2048 or old Diffie-Hellman, and where?**
+
 Hybrid key exchange is already in OpenSSL 3.5+ and OpenSSH 9.0+. On most
 current servers it's a configuration change, not a project. pq-audit tells you
 where you already have it, where you don't, and what's in the way.
 
 Findings are graded **RISK** (fix first), **WARN** (plan it) or **OK**, and
 tagged **[KEX]**, **[SIG]** or **[CFG]** (general configuration).
+
+## What's new
+
+**2.2.0 (January 2027)** finds weak host keys saved in `known_hosts`, weak
+private login keys, old Diffie-Hellman in SSH, TLS and IPsec, and weak SSH
+certificate authorities. It also knows NIST's new dates.
+
+Older versions are in the [changelog](CHANGELOG.md).
 
 ## What it checks
 
@@ -49,11 +77,11 @@ running, so containers with unhelpful names are found too.
 | # | Section | What it looks at |
 |---|---|---|
 | 1 | **Crypto libraries** | OpenSSL version on the host and inside each container. Can nginx, Apache (mod_ssl), PHP and curl actually do hybrid ML-KEM? |
-| 2 | **SSH** | The key exchanges sshd offers (from `sshd -T`). A **live test**: does a modern client really get ML-KEM, and what does a classical-only client get? Host key types and sizes. The key types in every user's `authorized_keys` |
-| 3 | **VPN** | WireGuard pre-shared keys (they protect a tunnel even if Curve25519 falls). OpenVPN: hybrid ML-KEM in `tls-groups` (2.7+ with OpenSSL 3.5+) and `tls-crypt`, graded separately. Notes on Tailscale and IPsec |
+| 2 | **SSH** | The key exchanges sshd offers (from `sshd -T`). A **live test**: does a modern client really get ML-KEM, and what does a classical-only client get? Old Diffie-Hellman methods (groups 1 and 14, group exchange with small primes). Host key types and sizes. SSH certificate authorities. For every user: key types in `authorized_keys`, private keys in `~/.ssh`, and **servers saved in `known_hosts` only by a weak key**, which would report a changed host key once that server retires it |
+| 3 | **VPN** | WireGuard pre-shared keys (they protect a tunnel even if Curve25519 falls). OpenVPN: hybrid ML-KEM in `tls-groups` (2.7+ with OpenSSL 3.5+) and `tls-crypt`, graded separately. IPsec proposals (`ipsec.conf`, swanctl): ML-KEM, classical only, or Diffie-Hellman groups that must go (1, 2, 5, 22-24). A note on Tailscale |
 | 4 | **Web servers** | **nginx / OpenResty** (`nginx -T`) and **Apache httpd** (every included file). Allowed TLS versions, including Apache's `+`/`-` `SSLProtocol` rules. Group lists (`ssl_ecdh_curve`, `ssl_conf_command Groups`, `SSLOpenSSLConfCmd Groups`), including the **colon trap** (below). Collects every TLS site name |
 | 5 | **Certificates** | Key type and size, signature algorithm, CA chain and expiry for site certificates and certbot / Let's Encrypt folders. certbot's renewal settings: will renewals keep the key type you chose? |
-| 6 | **Live TLS handshakes** | For each site found (or `--probe` target): Is the hybrid negotiated? Is an X25519-only client steered to the hybrid? What does a non-post-quantum client get? Is static-RSA key exchange (no forward secrecy) accepted? TLS 1.0/1.1? Which certificate is served? |
+| 6 | **Live TLS handshakes** | For each site found (or `--probe` target): Is the hybrid negotiated? Is an X25519-only client steered to the hybrid? What does a non-post-quantum client get? Is static-RSA key exchange (no forward secrecy) accepted? Finite-field Diffie-Hellman (DHE) under 3072 bits? TLS 1.0/1.1? Which certificate is served? |
 | 7 | **Databases** | MariaDB and MySQL (5.7, 8.0, 8.4). Is it listening on the network, including Debian's `mariadb.socket` that overrides `bind-address`, MySQL's port 33060, and Docker published ports? Is TLS available? Which accounts may log in from other hosts? |
 | 8 | **Application code** | Scans web roots (PHP, JavaScript, Python …) for TLS certificate checks turned off (`CURLOPT_SSL_VERIFYPEER => false`, `verify_peer`, …), public-key JWT algorithms (RS/PS/ES/EdDSA, which are classical signatures) and code that generates RSA keys of 1024 bits or less |
 | 9 | **DNS and mail** | DKIM key sizes at common selectors and DNSSEC signing algorithms for your domains (taken from the site names found, or `--domains`) |
@@ -71,7 +99,7 @@ and confirms it with a live handshake.
 
 ```
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ pq-audit 2.1.0  ·  post-quantum readiness audit  ·  read-only                │
+│ pq-audit 2.2.0  ·  post-quantum readiness audit  ·  read-only                │
 │ host  web1.example.org  ·  Debian GNU/Linux 13 (trixie)                      │
 │ user  root  ·  docker: 6 containers  ·  2026-12-07 23:28 UTC                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -204,9 +232,10 @@ Nothing is installed and nothing needs to be.
 It's built to be:
 
 - **Read-only.** It reads configuration (`sshd -T`, `nginx -T`, Apache's
-  include list, certbot's renewal files), certificates and public keys. It
-  never prints private keys or passwords, and it doesn't read
-  `/etc/shadow`.
+  include list, certbot's renewal files), certificates and public keys. To
+  find private SSH keys it reads the first line of the files in `~/.ssh` and
+  asks `ssh-keygen -l` for their type. It never prints private keys or
+  passwords, and it doesn't read `/etc/shadow`.
 - **Visible side effects only.** The SSH test makes two connections to
   `127.0.0.1` that stop before logging in, so sshd logs them. The TLS test
   makes a few handshakes per site. DNS lookups go to your normal resolver.
@@ -227,9 +256,15 @@ As with any script you run as root, read it first. It's one file.
 - Caddy, HAProxy, Traefik, lighttpd and mail servers are noted if running, but
   only tested through `--probe`.
 - Post-quantum signatures exist for SSH only: OpenSSH 10.6 (October 2026)
-  added the hybrid `ssh-mldsa44-ed25519`. Both ends need 10.6+, so keep a
+  added the hybrid `ssh-mldsa44-ed25519` (and `ssh-mldsa87-p384` is in
+  development). Both ends need 10.6+, so keep a
   classical key alongside it. Web PKI, DKIM and DNSSEC have none yet; there the
   advice is the strongest classical option available today.
+- OpenSSH's default on Debian and Ubuntu is to hash the names in `known_hosts`.
+  Hashing hides which entries belong to the same server, so a mix of strong and
+  weak entries is listed as not checked.
+- IPsec is read from the configuration files only, and hasn't been tried against
+  a live strongSwan or Libreswan server.
 - The MySQL 8.x paths follow MySQL's documented behaviour. They've been tested
   less than the MariaDB ones; reports are welcome.
 

@@ -82,6 +82,13 @@ reset; report_known_hosts me "$K" >/dev/null; check "hashed names, mixed: not ch
 printf '|1|aaa=|bbb= ssh-ed25519 %s' "$E" > "$K"
 reset; report_known_hosts me "$K" >/dev/null; check "hashed names, all weak (no final newline)" "WARN" "$(sevs)"
 
+if command -v ssh-keygen >/dev/null; then
+  ssh-keygen -q -t ecdsa -b 384 -N '' -f "$WORK/hk3"; ssh-keygen -q -t ed25519 -N '' -f "$WORK/hk2"
+  echo "a.example $(cut -d' ' -f1,2 "$WORK/hk3.pub")" > "$K"; ssh-keygen -q -H -f "$K" >/dev/null 2>&1
+  printf '%s\n' "a.example $(cut -d' ' -f1,2 "$WORK/hk2.pub")" "b.example $(cut -d' ' -f1,2 "$WORK/hk2.pub")" >> "$K"
+  check "a strong key under a hashed name counts" "1/2 0/1 [b.example]" "$(k)"
+fi
+
 echo "private login keys"
 mkdir -p "$WORK/ssh"; printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nx\n' > "$WORK/ssh/id_test"
 printf 'ssh-ed25519 %s\n' "$E" > "$WORK/ssh/id_test.pub"; echo "Host *" > "$WORK/ssh/config"

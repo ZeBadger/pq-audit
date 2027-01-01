@@ -635,7 +635,17 @@ known_hosts_scan() {
     [ "$G_SEV" = OK ] && strong[$h]=1
   done < "$1"
   KH_HOSTS=${#order[@]}
-  for h in ${order[@]+"${order[@]}"}; do [ -n "${strong[$h]:-}" ] || list+=("$h"); done
+  for h in ${order[@]+"${order[@]}"}; do
+    [ -n "${strong[$h]:-}" ] && continue
+    # the strong key may be on a hashed line: ssh-keygen can look a name up there
+    if [ $KH_HASHED -gt $KH_HWEAK ]; then
+      while read -r _ typ blob _; do
+        case "$typ" in ssh-rsa) fam=$(sshkey_family -k "$typ $blob") || continue ;; ssh-*|ecdsa-*|sk-*) fam=$(sshkey_type_name "$typ") ;; *) continue ;; esac
+        grade_key ${fam}; [ "$G_SEV" = OK ] && strong[$h]=1
+      done < <(tmo 5 ssh-keygen -F "$h" -f "$1" 2>/dev/null | grep -v '^[#@]')
+    fi
+    [ -n "${strong[$h]:-}" ] || list+=("$h")
+  done
   KH_WEAK=${#list[@]}
   KH_LIST=$(join_by ', ' ${list[@]+"${list[@]:0:5}"}); [ $KH_WEAK -gt 5 ] && KH_LIST+=", and $((KH_WEAK-5)) more"
   return 0

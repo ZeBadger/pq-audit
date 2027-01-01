@@ -11,23 +11,26 @@
 #
 # Run `pq-audit.sh --help` for options.
 
-VERSION="2.1.0"
+VERSION="2.2.0"
 set -uo pipefail
 umask 077
 
 usage() { cat <<'EOF'
-pq-audit 2.1.0 - read-only post-quantum readiness audit for Linux servers
+pq-audit 2.2.0 - read-only post-quantum readiness audit for Linux servers
 
 Usage: sudo ./pq-audit.sh [options]
 
 Finds what runs on the host and in its Docker containers (nginx/OpenResty,
 Apache httpd, MariaDB/MySQL, PHP, WireGuard, OpenSSH, certbot) and checks:
   1 libs   crypto libraries: can they do hybrid ML-KEM key exchange?
-  2 ssh    OpenSSH key exchange (live test), host keys, authorized_keys types
-  3 vpn    WireGuard pre-shared keys, OpenVPN hybrid TLS and tls-crypt, others
+  2 ssh    OpenSSH key exchange (live test), host keys, CA keys, login keys
+           (authorized_keys and private), host keys saved in known_hosts
+  3 vpn    WireGuard pre-shared keys, OpenVPN hybrid TLS and tls-crypt, IPsec
+           proposals, others
   4 web    nginx and Apache TLS settings: protocols, group list, the "colon trap"
   5 certs  certificate key types, CA chain, expiry, certbot renewal settings
-  6 tls    live handshakes per site: hybrid?, downgrade, static RSA, TLS 1.0/1.1
+  6 tls    live handshakes per site: hybrid?, downgrade, static RSA, old
+           Diffie-Hellman, TLS 1.0/1.1
   7 db     MariaDB/MySQL exposure and TLS
   8 app    application code: disabled TLS checks, JWT algorithms, weak RSA keys
   9 dns    DKIM key sizes and DNSSEC algorithms
@@ -361,6 +364,7 @@ grade_key() { # FAMILY BITS   (FAMILY: RSA EC ED25519 ED448 DSA SK-ECDSA SK-ED25
           case "$fam" in
             *SLH-DSA*) G_LABEL="SLH-DSA (post-quantum)" ;;
             *25519*)   G_LABEL="ML-DSA-${lvl:-?} + Ed25519 (hybrid post-quantum)" ;;
+            *P384*)    G_LABEL="ML-DSA-${lvl:-?} + ECDSA P-384 (hybrid post-quantum)" ;;
             *)         G_LABEL="ML-DSA-${lvl:-?} (post-quantum)" ;;
           esac
           G_SEV=OK
@@ -592,6 +596,83 @@ worst() { # list of severities -> worst
   local w=OK s; for s in "$@"; do case $s in RISK) w=RISK ;; WARN) [ $w = OK ] && w=WARN ;; esac; done; echo $w
 }
 
+# ssh_dh_grade KEXLIST SMALLEST_MODULUS: finite-field Diffie-Hellman in an SSH
+# key exchange list. Sets DH_SEV ("" = nothing to report) and DH_WHAT.
+ssh_dh_grade() {
+  local k what=(); DH_SEV=""; DH_WHAT=""
+  for k in ${1//,/ }; do
+    case "$k" in
+      diffie-hellman-group1-sha1) DH_SEV=RISK; what+=("$k (1024-bit)") ;;
+      diffie-hellman-group14-sha1|diffie-hellman-group-exchange-sha1) DH_SEV=RISK; what+=("$k (SHA-1)") ;;
+      diffie-hellman-group14-sha256) [ -n "$DH_SEV" ] || DH_SEV=WARN; what+=("$k (2048-bit)") ;;
+      diffie-hellman-group-exchange-sha256)
+        # sshd picks a prime from its moduli file, so the smallest one counts
+        if [ "${2:-0}" -gt 0 ] && [ "$2" -lt 2047 ]; then DH_SEV=RISK; what+=("$k (moduli from $(( $2 + 1 )) bits)")
+        elif [ "${2:-0}" -gt 0 ] && [ "$2" -lt 3071 ]; then [ -n "$DH_SEV" ] || DH_SEV=WARN; what+=("$k (moduli from $(( $2 + 1 )) bits)"); fi ;;
+    esac
+  done
+  DH_WHAT=$(join_by ', ' ${what[@]+"${what[@]}"})
+}
+# known_hosts_scan FILE: which host keys a client has saved. Sets
+#   KH_HOSTS  named hosts          KH_WEAK  named hosts saved only by weak keys
+#   KH_LIST   a few of those       KH_HASHED / KH_HWEAK  hashed lines / weak ones
+#   KH_CA     "@cert-authority" keys, as "FAMILY BITS" lines
+# A hashed line can't be matched to the other lines of the same host.
+known_hosts_scan() {
+  local line mark names typ blob h fam; declare -A strong=() seen=()
+  KH_HOSTS=0; KH_WEAK=0; KH_LIST=""; KH_HASHED=0; KH_HWEAK=0; KH_CA=""
+  local order=() list=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    mark=""
+    case "$line" in ''|'#'*|@revoked*) continue ;; @*) mark=${line%%[[:space:]]*}; line=${line#"$mark"} ;; esac
+    read -r names typ blob _ <<<"$line"
+    case "$typ" in ssh-rsa) fam=$(sshkey_family -k "$typ $blob") || continue ;; ssh-*|ecdsa-*|sk-*) fam=$(sshkey_type_name "$typ") ;; *) continue ;; esac
+    if [ "$mark" = @cert-authority ]; then KH_CA+="$fam"$'\n'; continue; fi
+    grade_key ${fam}
+    if [[ $names == '|'* ]]; then KH_HASHED=$((KH_HASHED+1)); [ "$G_SEV" = OK ] || KH_HWEAK=$((KH_HWEAK+1)); continue; fi
+    h=${names%%,*}
+    [ -n "${seen[$h]:-}" ] || { seen[$h]=1; order+=("$h"); }
+    [ "$G_SEV" = OK ] && strong[$h]=1
+  done < "$1"
+  KH_HOSTS=${#order[@]}
+  for h in ${order[@]+"${order[@]}"}; do
+    [ -n "${strong[$h]:-}" ] && continue
+    # the strong key may be on a hashed line: ssh-keygen can look a name up there
+    if [ $KH_HASHED -gt $KH_HWEAK ]; then
+      while read -r _ typ blob _; do
+        case "$typ" in ssh-rsa) fam=$(sshkey_family -k "$typ $blob") || continue ;; ssh-*|ecdsa-*|sk-*) fam=$(sshkey_type_name "$typ") ;; *) continue ;; esac
+        grade_key ${fam}; [ "$G_SEV" = OK ] && strong[$h]=1
+      done < <(tmo 5 ssh-keygen -F "$h" -f "$1" 2>/dev/null | grep -v '^[#@]')
+    fi
+    [ -n "${strong[$h]:-}" ] || list+=("$h")
+  done
+  KH_WEAK=${#list[@]}
+  KH_LIST=$(join_by ', ' ${list[@]+"${list[@]:0:5}"}); [ $KH_WEAK -gt 5 ] && KH_LIST+=", and $((KH_WEAK-5)) more"
+  return 0
+}
+# private_keys DIR: files in DIR that hold an SSH private key. Only the first
+# line is read, and never printed.
+private_keys() {
+  local f l
+  for f in "$1"/*; do
+    [ -f "$f" ] && [ -r "$f" ] || continue
+    case "$f" in *.pub) continue ;; esac
+    l=""; IFS= read -r -n 64 l < "$f" 2>/dev/null
+    case "$l" in "-----BEGIN "*"PRIVATE KEY-----"*) printf '%s\n' "$f" ;; esac
+  done
+}
+# report_keys SOURCE ACTION "FAMILY BITS"...: one finding for a set of keys
+report_keys() {
+  local src=$1 act=$2 k l w s=() parts=(); shift 2
+  declare -A cnt=()
+  for k in "$@"; do grade_key ${k}; cnt[$G_LABEL]=$(( ${cnt[$G_LABEL]:-0} + 1 )); s+=("$G_SEV"); done
+  [ ${#s[@]} -gt 0 ] || return 0
+  for l in "${!cnt[@]}"; do parts+=("${cnt[$l]}$TIMES $l"); done
+  w=$(worst "${s[@]}")
+  if [ "$w" = OK ]; then ok SIG "$src: $(join_by ', ' "${parts[@]}")"
+  else finding "$w" SIG "$src: $(join_by ', ' "${parts[@]}")" "$act"; fi
+}
+
 sec_ssh() {
   section 2 ssh "SSH"
   local sshd; sshd=$(command -v sshd 2>/dev/null || { [ -x /usr/sbin/sshd ] && echo /usr/sbin/sshd; })
@@ -603,7 +684,7 @@ sec_ssh() {
       info "this OpenSSH has no post-quantum keys: ssh-mldsa44-ed25519 needs 10.6+; until then P-384 / RSA-3072+ is the best stopgap"
     fi
   fi
-  if [ -z "$sshd" ]; then info "no OpenSSH server installed"; return; fi
+  if [ -z "$sshd" ]; then info "no OpenSSH server installed"; ssh_accounts; return; fi
   if ! pgrep -x sshd >/dev/null 2>&1 && ! pgrep -f 'sshd:' >/dev/null 2>&1 && ! systemctl is-active --quiet ssh.socket 2>/dev/null; then
     info "sshd is installed but not running"
   fi
@@ -624,6 +705,10 @@ sec_ssh() {
            "Upgrade OpenSSH (9.0+ has sntrup761x25519, 9.9+ mlkem768x25519, 10.0+ prefers it by default) and keep them in KexAlgorithms"
     fi
     port=$(awk '/^port /{print $2; exit}' <<<"$T")
+    local mf; mf=$(awk '/^modulifile /{print $2; exit}' <<<"$T"); mf=${mf:-/etc/ssh/moduli}
+    ssh_dh_grade "$kex" "$(awk '!/^#/ && $5 {if (!m || $5+0 < m) m = $5+0} END{print m+0}' "$mf" 2>/dev/null)"
+    [ -n "$DH_SEV" ] && finding "$DH_SEV" KEX "sshd still allows old Diffie-Hellman: $DH_WHAT" \
+      "Take the old Diffie-Hellman methods out of sshd KexAlgorithms ($DH_WHAT); for group-exchange-sha256, removing primes under 3072 bits from the moduli file also works"
   fi
 
   # live: what does a modern client get? does a classical-only client get in?
@@ -675,20 +760,54 @@ sec_ssh() {
     esac
   fi
 
-  # authorized_keys: types per account, never the keys themselves
-  local home user ak n=0
+  # certificate authorities: whoever holds a CA's private key can sign logins
+  # or host certificates, so the CA key matters more than any single key
+  local ca x cas=() CA_ACT="Move the SSH certificate authority to an ECDSA P-384 key (or ssh-mldsa44-ed25519 once every machine runs OpenSSH 10.6+): trust the new CA key beside the old one, sign again, then drop the old one"
+  ca=$(awk '/^trustedusercakeys /{print $2; exit}' <<<"$T")
+  if [ -n "$ca" ] && [ "$ca" != none ]; then
+    if [ -r "$ca" ]; then
+      while IFS= read -r line; do x=$(ak_key "$line"); [ -n "$x" ] && x=$(sshkey_family -k "$x") && cas+=("$x"); done < "$ca"
+      report_keys "CA keys trusted to sign logins ($ca)" "$CA_ACT" ${cas[@]+"${cas[@]}"}
+    else notchecked "the CA keys in TrustedUserCAKeys $ca (not readable)"; fi
+  fi
+  for f in $(awk '/^hostcertificate /{print $2}' <<<"$T"); do
+    x=$(tmo 10 ssh-keygen -Lf "$f" 2>/dev/null | sed -n 's/^ *Signing CA: \([^ ]*\) .*/\1/p' | head -1)
+    x=$(ssh_ca_family "$x" "$(tmo 10 ssh-keygen -Lf "$f" 2>/dev/null | sed -n 's/^ *Signing CA:.*(using \([^)]*\)).*/\1/p' | head -1)")
+    if [ -n "$x" ]; then report_keys "host certificate $f signed by a CA key" "$CA_ACT" "$x"
+    else notchecked "the CA key type behind host certificate $f"; fi
+  done
+  ssh_accounts
+}
+# "Signing CA" type and signature algorithm from ssh-keygen -L -> "FAMILY BITS".
+# The size of an RSA CA isn't shown there, so RSA gives nothing.
+ssh_ca_family() {
+  case "$1:$2" in ECDSA:ecdsa-sha2-nistp*) echo "EC ${2#ecdsa-sha2-nistp}" ;; ED25519:*) echo "ED25519 256" ;; *MLDSA*:*) echo "$1 0" ;; esac
+}
+
+# per account: authorized_keys, private keys and saved host keys. Key types
+# only, never the keys themselves.
+ssh_accounts() {
+  local ft line f
+  local home user ak n=0 f2 pk
+  declare -A did=()
   while IFS=: read -r user _ _ _ _ home _; do
+    # accounts that share a home directory (often /) are looked at once
+    [ -n "$home" ] && [ -z "${did[$home]:-}" ] || continue; did[$home]=1
     for ak in "$home/.ssh/authorized_keys" "$home/.ssh/authorized_keys2"; do
       [ -r "$ak" ] && [ -s "$ak" ] || continue
-      declare -A cnt=(); local s=() k lbl
+      declare -A cnt=(); local s=() k lbl ca_keys=()
       while IFS= read -r line; do
         k=$(ak_key "$line")
         [ -n "$k" ] || continue
-        ft=$(sshkey_family -k "$k") || continue; grade_key ${ft}
-        lbl="$G_LABEL"; cnt[$lbl]=$(( ${cnt[$lbl]:-0} + 1 )); s+=("$G_SEV")
+        ft=$(sshkey_family -k "$k") || continue
+        # an option before the key makes it a CA: it signs logins for this account
+        if [[ ",${line%%"$k"*}" =~ [,[:space:]]cert-authority[,[:space:]] ]]; then ca_keys+=("$ft"); continue; fi
+        grade_key ${ft}; lbl="$G_LABEL"; cnt[$lbl]=$(( ${cnt[$lbl]:-0} + 1 )); s+=("$G_SEV")
       done < <(grep -vE '^[[:space:]]*(#|$)' "$ak")
+      report_keys "$user: CA keys trusted for logins ($ak)" "Move the SSH certificate authority to an ECDSA P-384 key (or ssh-mldsa44-ed25519 once every machine runs OpenSSH 10.6+): trust the new CA key beside the old one, sign again, then drop the old one" ${ca_keys[@]+"${ca_keys[@]}"}
+      [ ${#ca_keys[@]} -gt 0 ] && n=$((n+1))
       [ ${#s[@]} -gt 0 ] || { unset cnt; continue; }
-      n=$((n+1))
+      [ ${#ca_keys[@]} -gt 0 ] || n=$((n+1))
       local parts=() l
       for l in "${!cnt[@]}"; do parts+=("${cnt[$l]}$TIMES $l"); done
       local w; w=$(worst "${s[@]}")
@@ -699,10 +818,43 @@ sec_ssh() {
       esac
       unset cnt
     done
+
+    # private keys this account logs in to other machines with
+    local pks=() odd=0
+    while IFS= read -r pk; do
+      [ -n "$pk" ] || continue
+      if f2=$(tmo 5 ssh-keygen -lf "$pk" 2>/dev/null) && [ -n "$f2" ]; then pks+=("$(sshkey_type "$f2")"); else odd=$((odd+1)); fi
+    done < <(private_keys "$home/.ssh")
+    report_keys "$user: private keys in $home/.ssh" \
+      "Replace the RSA-2048 / 256-bit private keys in $home/.ssh with an ECDSA P-384 key (ssh-keygen -t ecdsa -b 384): add the new public key on the servers they open, test it, then remove the old one from both ends" ${pks[@]+"${pks[@]}"}
+    [ $odd -gt 0 ] && notchecked "$odd private key(s) in $home/.ssh (ssh-keygen can't tell the type: an old format with a passphrase, or not an SSH key)"
+
+    # host keys this account has saved for other servers
+    for f2 in "$home/.ssh/known_hosts" "$home/.ssh/known_hosts2"; do
+      [ -r "$f2" ] && [ -s "$f2" ] && report_known_hosts "$user" "$f2"
+    done
   done < <(getent passwd 2>/dev/null || cat /etc/passwd)
   if [ $n -eq 0 ]; then
-    if [ $IS_ROOT = 1 ]; then info "no authorized_keys files"; else notchecked "other accounts' authorized_keys (run as root)"; fi
-  elif [ $IS_ROOT = 0 ]; then notchecked "other accounts' authorized_keys (run as root)"; fi
+    if [ $IS_ROOT = 1 ]; then info "no authorized_keys files"; else notchecked "other accounts' authorized_keys, private keys and known_hosts (run as root)"; fi
+  elif [ $IS_ROOT = 0 ]; then notchecked "other accounts' authorized_keys, private keys and known_hosts (run as root)"; fi
+  [ -r /etc/ssh/ssh_known_hosts ] && [ -s /etc/ssh/ssh_known_hosts ] && report_known_hosts "all accounts" /etc/ssh/ssh_known_hosts
+  return 0
+}
+report_known_hosts() { # WHO FILE
+  local act="Save the stronger host key of these servers: connect once with ssh -o HostKeyAlgorithms=ecdsa-sha2-nistp384,rsa-sha2-512 HOST and check the fingerprint against the server's own (ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub there). Do it before a server retires its old keys, or ssh will report a changed host key"
+  known_hosts_scan "$2"
+  if [ $KH_WEAK -gt 0 ]; then
+    warn SIG "$1: $KH_WEAK of $KH_HOSTS servers in $2 are known only by a weak host key: $KH_LIST" "$act"
+  elif [ $KH_HOSTS -gt 0 ]; then ok SIG "$1: all $KH_HOSTS servers in $2 are known by a strong host key"; fi
+  if [ $KH_HASHED -gt 0 ] && [ $KH_HWEAK -eq $KH_HASHED ]; then
+    warn SIG "$1: all $KH_HASHED saved host keys with hashed names in $2 are weak" "$act"
+  elif [ $KH_HWEAK -gt 0 ]; then
+    notchecked "which servers $1 knows only by a weak key: $KH_HWEAK of $KH_HASHED hashed entries in $2 are weak, and hashing hides which belong together (ssh-keygen -F HOST -f FILE shows one server's)"
+  fi
+  if [ -n "$KH_CA" ]; then
+    local cas=(); mapfile -t cas < <(printf '%s' "$KH_CA")
+    report_keys "$1: CA keys trusted to sign host keys ($2)" "Move the SSH certificate authority to an ECDSA P-384 key (or ssh-mldsa44-ed25519 once every machine runs OpenSSH 10.6+): trust the new CA key beside the old one, sign again, then drop the old one" "${cas[@]}"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -751,6 +903,31 @@ ovpn_grade() {
   return 0
 }
 
+# ike_grade PROPOSALS: IKE/ESP proposals (strongSwan or Libreswan spelling).
+# Sets IKE_SEV and IKE_WHAT. DH groups 22-24 use FIPS 186-type parameters,
+# which NIST no longer allows at all; groups 1, 2 and 5 are simply too small.
+ike_grade() {
+  local p=${1,,} t bad=() old=() cl=0 pq=0
+  for t in $(tr ',;+!-' '     ' <<<"$p"); do
+    case "$t" in
+      *mlkem*) pq=1 ;;
+      modp1024s160|modp2048s224|modp2048s256|dh22|dh23|dh24) bad+=("$t"); cl=1 ;;
+      modp768|modp1024|modp1536|dh1|dh2|dh5) bad+=("$t"); cl=1 ;;
+      modp2048|dh14) old+=("$t"); cl=1 ;;
+      modp[0-9]*|ecp[0-9]*|x25519|x448|curve25519|curve448|dh[0-9]*) cl=1 ;;
+    esac
+  done
+  IKE_WHAT=""
+  if [ ${#bad[@]} -gt 0 ]; then IKE_SEV=RISK; IKE_WHAT="old Diffie-Hellman groups ($(printf '%s\n' "${bad[@]}" | sort -u | paste -sd' ' -))"
+  elif [ $pq = 1 ]; then IKE_SEV=OK; IKE_WHAT="ML-KEM offered"
+  elif [ $cl = 1 ]; then IKE_SEV=RISK; IKE_WHAT="classical key exchange only"; [ ${#old[@]} -gt 0 ] && IKE_WHAT+=", with 2048-bit ${old[0]}"
+  else IKE_SEV=""; fi
+}
+# the proposal lines of ipsec.conf (ike=, esp=) and swanctl (proposals = )
+ike_proposals() {
+  sed -nE 's/#.*//; s/^[[:space:]]*(ike|esp|phase2alg|proposals|esp_proposals)[[:space:]]*=[[:space:]]*"?([^"]*[^"[:space:]])"?[[:space:]]*$/\2/p' "$1" 2>/dev/null
+}
+
 sec_vpn() {
   section 3 vpn "VPN"
   local t i n none found=0
@@ -785,7 +962,21 @@ sec_vpn() {
   for oc in $(containers_running openvpn | uniq_lines); do
     found=1; notchecked "OpenVPN in container $oc: run pq-audit inside it to see its settings"
   done
-  if have swanctl || have ipsec; then found=1; info "strongSwan found: version 6 supports ML-KEM in IKEv2 proposals (e.g. aes256gcm16-prfsha384-x25519-ke1_mlkem768)"; fi
+  if have swanctl || have ipsec; then
+    found=1
+    local f pr seen=0
+    for f in /etc/ipsec.conf /etc/ipsec.d/*.conf /etc/swanctl/swanctl.conf /etc/swanctl/conf.d/*.conf; do
+      [ -f "$f" ] || continue
+      [ -r "$f" ] || { notchecked "IPsec proposals in $f (run as root)"; seen=1; continue; }
+      while IFS= read -r pr; do
+        ike_grade "$pr"; [ -n "$IKE_SEV" ] || continue; seen=1
+        if [ "$IKE_SEV" = OK ]; then ok KEX "IPsec $f: $IKE_WHAT ($pr)"
+        else finding "$IKE_SEV" KEX "IPsec $f: $IKE_WHAT ($pr)" \
+          "Use ML-KEM in the IPsec proposals at both ends ($f): strongSwan 6+ e.g. aes256gcm16-prfsha384-x25519-ke1_mlkem768. Remove groups 1, 2, 5 and 22-24 now"; fi
+      done < <(ike_proposals "$f" | uniq_lines)
+    done
+    [ $seen = 0 ] && notchecked "IPsec key exchange: no proposals set in ipsec.conf or swanctl, so the software's defaults apply (swanctl --list-sas shows what was negotiated)"
+  fi
   [ $found = 0 ] && info "no VPN found (WireGuard, OpenVPN, strongSwan, Tailscale)"
   return 0
 }
@@ -1152,6 +1343,8 @@ sec_certs() {
 # ---------------------------------------------------------------------------
 # 6. live TLS handshakes
 # ---------------------------------------------------------------------------
+# s_client output -> size of the finite-field Diffie-Hellman key, if one was used
+dhe_bits() { sed -n 's/^\(Peer\|Server\) Temp Key: DH, \([0-9]*\) bits.*/\2/p' "$1" | head -1; }
 probe_site() { # ADDR SNI LABEL
   local addr=$1 sni=$2 label=$3 o="$TMP/p_$RANDOM" grp="" res=() sev=OK acts=() cl ka have13=0 certsrc=""
   capture "$o.1" "TLS 1.3 handshake with $label" tmo 10 openssl s_client -connect "$addr" -servername "$sni" -tls1_3 -showcerts
@@ -1193,6 +1386,14 @@ probe_site() { # ADDR SNI LABEL
   if [ -n "$ka" ] && [ "$ka" != "(NONE)" ]; then
     sev=RISK; res+=("STATIC-RSA $ka accepted"); acts+=("Disable static-RSA cipher suites on $label (allow ECDHE suites only)")
   elif [ -n "$certsrc" ]; then res+=("no static RSA"); fi
+  # finite-field Diffie-Hellman (TLS 1.2 DHE suites)
+  capture "$o.7" "Diffie-Hellman test on $label" tmo 10 openssl s_client -connect "$addr" -servername "$sni" -tls1_2 -cipher 'DHE:@SECLEVEL=0'
+  local dh; dh=$(dhe_bits "$o.7")
+  if [ -n "$dh" ]; then
+    res+=("DHE $dh-bit accepted")
+    if [ "$dh" -lt 2048 ]; then sev=RISK; elif [ "$dh" -lt 3072 ] && [ $sev = OK ]; then sev=WARN; fi
+    [ "$dh" -lt 3072 ] && acts+=("Turn off DHE cipher suites on $label (allow ECDHE suites only): $dh-bit finite-field Diffie-Hellman")
+  fi
   # TLS 1.0/1.1
   capture "$o.6" "TLS 1.0/1.1 test on $label" tmo 10 openssl s_client -connect "$addr" -servername "$sni" -tls1_1 -cipher 'DEFAULT:@SECLEVEL=0' -showcerts
   ka=$(sed -n 's/.*Cipher is \([^ ]*\).*/\1/p' "$o.6" | head -1)
@@ -1563,6 +1764,8 @@ _s "" ""
 _s "${C_DIM}Key exchange first: it protects traffic that can be recorded today. Signatures matter at the${C_RST}" "Key exchange first: it protects traffic that can be recorded today. Signatures matter at the"
 _s "${C_DIM}time of an attack: OpenSSH 10.6+ has post-quantum keys (ssh-mldsa44-ed25519); certificates${C_RST}" "time of an attack: OpenSSH 10.6+ has post-quantum keys (ssh-mldsa44-ed25519); certificates"
 _s "${C_DIM}and DKIM have none to use yet, so the strongest classical keys are the right choice there.${C_RST}" "and DKIM have none to use yet, so the strongest classical keys are the right choice there."
+_s "${C_DIM}NIST's dates (30 Dec 2026): P-256, Ed25519 and X25519 on their own are deprecated now and not${C_RST}" "NIST's dates (30 Dec 2026): P-256, Ed25519 and X25519 on their own are deprecated now and not"
+_s "${C_DIM}allowed after 2027; RSA and P-384 are deprecated after 2028 and planned to end after 2032.${C_RST}" "allowed after 2027; RSA and P-384 are deprecated after 2028 and planned to end after 2032."
 _s "${C_DIM}pq-audit changed nothing on this system.${C_RST}" "pq-audit changed nothing on this system."
 [ -n "$REPORT" ] && printf '%sreport: %s%s\n' "$C_DIM" "$REPORT" "$C_RST"
 
